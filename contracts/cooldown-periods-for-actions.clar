@@ -207,3 +207,231 @@
 (define-read-only (get-contract-owner)
   CONTRACT_OWNER
 )
+
+
+
+(define-constant ERR_INVALID_PARAMETERS (err u104))
+
+(define-map action-configs
+  { action: (string-ascii 50) }
+  { 
+    base-price: uint,
+    surge-multiplier: uint,
+    decay-rate: uint,
+    time-window: uint
+  }
+)
+
+(define-map action-demand-data
+  { action: (string-ascii 50) }
+  {
+    total-usage: uint,
+    window-start: uint,
+    current-price: uint
+  }
+)
+
+(define-map user-action-history
+  { user: principal, action: (string-ascii 50) }
+  { last-price-paid: uint, total-spent: uint, usage-count: uint }
+)
+
+(define-data-var total-revenue uint u0)
+
+(define-public (configure-action 
+  (action (string-ascii 50)) 
+  (base-price uint) 
+  (surge-multiplier uint) 
+  (decay-rate uint) 
+  (time-window uint))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+    (asserts! (and (> base-price u0) (> surge-multiplier u100) (> time-window u0)) ERR_INVALID_PARAMETERS)
+    (map-set action-configs
+      { action: action }
+      { 
+        base-price: base-price,
+        surge-multiplier: surge-multiplier,
+        decay-rate: decay-rate,
+        time-window: time-window
+      }
+    )
+    (map-set action-demand-data
+      { action: action }
+      { total-usage: u0, window-start: stacks-block-height, current-price: base-price }
+    )
+    (ok true)
+  )
+)
+
+(define-public (execute-action (action (string-ascii 50)))
+  (let (
+    (config (unwrap! (map-get? action-configs { action: action }) ERR_ACTION_NOT_FOUND))
+    (demand-data (unwrap! (map-get? action-demand-data { action: action }) ERR_ACTION_NOT_FOUND))
+    (current-block stacks-block-height)
+    (updated-demand (update-demand-metrics action config demand-data current-block))
+    (current-price (get current-price updated-demand))
+    (user-history (default-to 
+      { last-price-paid: u0, total-spent: u0, usage-count: u0 }
+      (map-get? user-action-history { user: tx-sender, action: action })
+    ))
+  )
+    (begin
+      (asserts! (>= (stx-get-balance tx-sender) current-price) ERR_INSUFFICIENT_PAYMENT)
+      
+      (if (> current-price u0)
+        (begin
+          (unwrap! (stx-transfer? current-price tx-sender (as-contract tx-sender)) ERR_TRANSFER_FAILED)
+          (var-set total-revenue (+ (var-get total-revenue) current-price))
+        )
+        true
+      )
+      
+      (map-set action-demand-data
+        { action: action }
+        {
+          total-usage: (+ (get total-usage updated-demand) u1),
+          window-start: (get window-start updated-demand),
+          current-price: (calculate-new-price config (+ (get total-usage updated-demand) u1))
+        }
+      )
+      
+      (map-set user-action-history
+        { user: tx-sender, action: action }
+        {
+          last-price-paid: current-price,
+          total-spent: (+ (get total-spent user-history) current-price),
+          usage-count: (+ (get usage-count user-history) u1)
+        }
+      )
+      
+      (ok {
+        action: action,
+        price-paid: current-price,
+        new-price: (calculate-new-price config (+ (get total-usage updated-demand) u1)),
+        demand-level: (+ (get total-usage updated-demand) u1)
+      })
+    )
+  )
+)
+
+(define-private (update-demand-metrics (action (string-ascii 50)) (config (tuple (base-price uint) (surge-multiplier uint) (decay-rate uint) (time-window uint))) (demand-data (tuple (total-usage uint) (window-start uint) (current-price uint))) (current-block uint))
+  (let (
+    (time-window (get time-window config))
+    (window-start (get window-start demand-data))
+    (blocks-elapsed (- current-block window-start))
+  )
+    (if (>= blocks-elapsed time-window)
+      {
+        total-usage: u0,
+        window-start: current-block,
+        current-price: (get base-price config)
+      }
+      (let (
+        (decay-amount (/ (* (get total-usage demand-data) (get decay-rate config)) u100))
+        (decayed-usage (if (> (get total-usage demand-data) decay-amount)
+          (- (get total-usage demand-data) decay-amount)
+          u0))
+      )
+        {
+          total-usage: decayed-usage,
+          window-start: window-start,
+          current-price: (calculate-new-price config decayed-usage)
+        }
+      )
+    )
+  )
+)
+
+(define-private (calculate-new-price (config (tuple (base-price uint) (surge-multiplier uint) (decay-rate uint) (time-window uint))) (usage-count uint))
+  (let (
+    (base-price (get base-price config))
+    (surge-multiplier (get surge-multiplier config))
+    (surge-factor (+ u100 (* usage-count (- surge-multiplier u100))))
+  )
+    (/ (* base-price surge-factor) u100)
+  )
+)
+
+(define-public (withdraw-revenue (amount uint))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+    (asserts! (<= amount (var-get total-revenue)) ERR_INSUFFICIENT_PAYMENT)
+    (unwrap! (as-contract (stx-transfer? amount tx-sender CONTRACT_OWNER)) ERR_TRANSFER_FAILED)
+    (var-set total-revenue (- (var-get total-revenue) amount))
+    (ok amount)
+  )
+)
+
+(define-read-only (get-current-price (action (string-ascii 50)))
+  (let (
+    (config (map-get? action-configs { action: action }))
+    (demand-data (map-get? action-demand-data { action: action }))
+  )
+    (match config
+      some-config
+        (match demand-data
+          some-demand
+            (let (
+              (updated-demand (update-demand-metrics action some-config some-demand stacks-block-height))
+            )
+              (some (get current-price updated-demand))
+            )
+          none
+        )
+      none
+    )
+  )
+)
+
+(define-read-only (get-action-stats (action (string-ascii 50)))
+  (let (
+    (config (map-get? action-configs { action: action }))
+    (demand-data (map-get? action-demand-data { action: action }))
+  )
+    (match config
+      some-config
+        (match demand-data
+          some-demand
+            (some {
+              base-price: (get base-price some-config),
+              current-price: (get current-price some-demand),
+              total-usage: (get total-usage some-demand),
+              window-start: (get window-start some-demand)
+            })
+          none
+        )
+      none
+    )
+  )
+)
+
+(define-read-only (get-user-stats (user principal) (action (string-ascii 50)))
+  (map-get? user-action-history { user: user, action: action })
+)
+
+(define-read-only (get-total-revenue)
+  (var-get total-revenue)
+)
+
+(define-read-only (predict-next-price (action (string-ascii 50)))
+  (let (
+    (config (map-get? action-configs { action: action }))
+    (demand-data (map-get? action-demand-data { action: action }))
+  )
+    (match config
+      some-config
+        (match demand-data
+          some-demand
+            (let (
+              (updated-demand (update-demand-metrics action some-config some-demand stacks-block-height))
+              (next-usage (+ (get total-usage updated-demand) u1))
+            )
+              (some (calculate-new-price some-config next-usage))
+            )
+          none
+        )
+      none
+    )
+  )
+)
