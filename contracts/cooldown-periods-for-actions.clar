@@ -435,3 +435,177 @@
     )
   )
 )
+
+(define-constant ERR_SUBSCRIPTION_NOT_FOUND (err u106))
+(define-constant ERR_INSUFFICIENT_CREDITS (err u107))
+
+(define-map action-subscription-plans
+  { action: (string-ascii 50) }
+  { 
+    credits-per-subscription: uint,
+    subscription-price: uint,
+    active: bool
+  }
+)
+
+(define-map user-subscriptions
+  { user: principal, action: (string-ascii 50) }
+  { 
+    credits-remaining: uint,
+    subscription-block: uint,
+    total-credits-purchased: uint
+  }
+)
+
+(define-data-var subscription-revenue uint u0)
+
+(define-public (create-subscription-plan 
+  (action (string-ascii 50)) 
+  (credits-per-subscription uint) 
+  (subscription-price uint))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+    (asserts! (and (> credits-per-subscription u0) (> subscription-price u0)) ERR_INVALID_PARAMETERS)
+    (ok (map-set action-subscription-plans
+      { action: action }
+      { 
+        credits-per-subscription: credits-per-subscription,
+        subscription-price: subscription-price,
+        active: true
+      }
+    ))
+  )
+)
+
+(define-public (purchase-subscription (action (string-ascii 50)))
+  (let (
+    (plan (unwrap! (map-get? action-subscription-plans { action: action }) ERR_SUBSCRIPTION_NOT_FOUND))
+    (subscription-price (get subscription-price plan))
+    (credits-per-subscription (get credits-per-subscription plan))
+    (current-subscription (default-to 
+      { credits-remaining: u0, subscription-block: u0, total-credits-purchased: u0 }
+      (map-get? user-subscriptions { user: tx-sender, action: action })
+    ))
+  )
+    (begin
+      (asserts! (get active plan) ERR_SUBSCRIPTION_NOT_FOUND)
+      (asserts! (>= (stx-get-balance tx-sender) subscription-price) ERR_INSUFFICIENT_PAYMENT)
+      
+      (unwrap! (stx-transfer? subscription-price tx-sender (as-contract tx-sender)) ERR_TRANSFER_FAILED)
+      (var-set subscription-revenue (+ (var-get subscription-revenue) subscription-price))
+      
+      (map-set user-subscriptions
+        { user: tx-sender, action: action }
+        {
+          credits-remaining: (+ (get credits-remaining current-subscription) credits-per-subscription),
+          subscription-block: stacks-block-height,
+          total-credits-purchased: (+ (get total-credits-purchased current-subscription) credits-per-subscription)
+        }
+      )
+      
+      (ok {
+        action: action,
+        credits-added: credits-per-subscription,
+        total-credits: (+ (get credits-remaining current-subscription) credits-per-subscription),
+        price-paid: subscription-price
+      })
+    )
+  )
+)
+
+(define-public (perform-subscription-action (action (string-ascii 50)))
+  (let (
+    (subscription (unwrap! (map-get? user-subscriptions { user: tx-sender, action: action }) ERR_SUBSCRIPTION_NOT_FOUND))
+    (credits-remaining (get credits-remaining subscription))
+    (current-count (default-to u0 (get count (map-get? user-action-counts { user: tx-sender, action: action }))))
+  )
+    (begin
+      (asserts! (> credits-remaining u0) ERR_INSUFFICIENT_CREDITS)
+      
+      (map-set user-subscriptions
+        { user: tx-sender, action: action }
+        {
+          credits-remaining: (- credits-remaining u1),
+          subscription-block: (get subscription-block subscription),
+          total-credits-purchased: (get total-credits-purchased subscription)
+        }
+      )
+      
+      (map-set user-last-action-time 
+        { user: tx-sender, action: action } 
+        { last-time: stacks-block-height }
+      )
+      
+      (map-set user-action-counts 
+        { user: tx-sender, action: action } 
+        { count: (+ current-count u1) }
+      )
+      
+      (ok { 
+        action: action, 
+        user: tx-sender, 
+        block: stacks-block-height, 
+        count: (+ current-count u1),
+        credits-remaining: (- credits-remaining u1),
+        subscription-used: true
+      })
+    )
+  )
+)
+
+(define-public (toggle-subscription-plan (action (string-ascii 50)) (active bool))
+  (let (
+    (plan (unwrap! (map-get? action-subscription-plans { action: action }) ERR_SUBSCRIPTION_NOT_FOUND))
+  )
+    (begin
+      (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+      (ok (map-set action-subscription-plans
+        { action: action }
+        { 
+          credits-per-subscription: (get credits-per-subscription plan),
+          subscription-price: (get subscription-price plan),
+          active: active
+        }
+      ))
+    )
+  )
+)
+
+(define-public (withdraw-subscription-revenue (amount uint))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+    (asserts! (<= amount (var-get subscription-revenue)) ERR_INSUFFICIENT_PAYMENT)
+    (unwrap! (as-contract (stx-transfer? amount tx-sender CONTRACT_OWNER)) ERR_TRANSFER_FAILED)
+    (var-set subscription-revenue (- (var-get subscription-revenue) amount))
+    (ok amount)
+  )
+)
+
+(define-read-only (get-subscription-plan (action (string-ascii 50)))
+  (map-get? action-subscription-plans { action: action })
+)
+
+(define-read-only (get-user-subscription (user principal) (action (string-ascii 50)))
+  (map-get? user-subscriptions { user: user, action: action })
+)
+
+(define-read-only (get-subscription-revenue)
+  (var-get subscription-revenue)
+)
+
+(define-read-only (can-use-subscription (user principal) (action (string-ascii 50)))
+  (let (
+    (subscription (map-get? user-subscriptions { user: user, action: action }))
+    (plan (map-get? action-subscription-plans { action: action }))
+  )
+    (match subscription
+      some-subscription
+        (match plan
+          some-plan
+            (and (get active some-plan) (> (get credits-remaining some-subscription) u0))
+          false
+        )
+      false
+    )
+  )
+)
