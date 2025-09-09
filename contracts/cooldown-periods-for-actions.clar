@@ -609,3 +609,285 @@
     )
   )
 )
+
+(define-constant ERR_INVALID_TIMEFRAME (err u108))
+
+(define-map action-analytics
+  { action: (string-ascii 50) }
+  {
+    total-executions: uint,
+    total-revenue: uint,
+    first-execution-block: uint,
+    last-execution-block: uint,
+    unique-users: uint,
+    failed-attempts: uint
+  }
+)
+
+(define-map daily-analytics
+  { action: (string-ascii 50), day: uint }
+  {
+    executions: uint,
+    revenue: uint,
+    unique-users-today: uint
+  }
+)
+
+(define-map user-analytics
+  { user: principal }
+  {
+    total-actions: uint,
+    total-spent: uint,
+    first-action-block: uint,
+    last-action-block: uint,
+    unique-actions-used: uint
+  }
+)
+
+(define-map action-user-registry
+  { action: (string-ascii 50), user: principal }
+  { has-used: bool }
+)
+
+(define-map daily-user-registry
+  { action: (string-ascii 50), day: uint, user: principal }
+  { has-used-today: bool }
+)
+
+(define-data-var total-contract-executions uint u0)
+(define-data-var total-unique-users uint u0)
+(define-data-var contract-launch-block uint u0)
+
+(define-public (initialize-analytics)
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+    (asserts! (is-eq (var-get contract-launch-block) u0) ERR_UNAUTHORIZED)
+    (var-set contract-launch-block stacks-block-height)
+    (ok true)
+  )
+)
+
+(define-private (update-analytics (action (string-ascii 50)) (user principal) (revenue uint) (success bool))
+  (let (
+    (current-block stacks-block-height)
+    (current-day (/ current-block u144))
+    (action-stats (default-to 
+      { total-executions: u0, total-revenue: u0, first-execution-block: u0, last-execution-block: u0, unique-users: u0, failed-attempts: u0 }
+      (map-get? action-analytics { action: action })
+    ))
+    (daily-stats (default-to 
+      { executions: u0, revenue: u0, unique-users-today: u0 }
+      (map-get? daily-analytics { action: action, day: current-day })
+    ))
+    (user-stats (default-to 
+      { total-actions: u0, total-spent: u0, first-action-block: u0, last-action-block: u0, unique-actions-used: u0 }
+      (map-get? user-analytics { user: user })
+    ))
+    (is-new-user (is-none (map-get? action-user-registry { action: action, user: user })))
+    (is-new-daily-user (is-none (map-get? daily-user-registry { action: action, day: current-day, user: user })))
+  )
+    (if success
+      (begin
+        (map-set action-analytics
+          { action: action }
+          {
+            total-executions: (+ (get total-executions action-stats) u1),
+            total-revenue: (+ (get total-revenue action-stats) revenue),
+            first-execution-block: (if (is-eq (get first-execution-block action-stats) u0) current-block (get first-execution-block action-stats)),
+            last-execution-block: current-block,
+            unique-users: (if is-new-user (+ (get unique-users action-stats) u1) (get unique-users action-stats)),
+            failed-attempts: (get failed-attempts action-stats)
+          }
+        )
+        (map-set daily-analytics
+          { action: action, day: current-day }
+          {
+            executions: (+ (get executions daily-stats) u1),
+            revenue: (+ (get revenue daily-stats) revenue),
+            unique-users-today: (if is-new-daily-user (+ (get unique-users-today daily-stats) u1) (get unique-users-today daily-stats))
+          }
+        )
+        (map-set user-analytics
+          { user: user }
+          {
+            total-actions: (+ (get total-actions user-stats) u1),
+            total-spent: (+ (get total-spent user-stats) revenue),
+            first-action-block: (if (is-eq (get first-action-block user-stats) u0) current-block (get first-action-block user-stats)),
+            last-action-block: current-block,
+            unique-actions-used: (if is-new-user (+ (get unique-actions-used user-stats) u1) (get unique-actions-used user-stats))
+          }
+        )
+        (if is-new-user
+          (map-set action-user-registry { action: action, user: user } { has-used: true })
+          true
+        )
+        (if is-new-daily-user
+          (map-set daily-user-registry { action: action, day: current-day, user: user } { has-used-today: true })
+          true
+        )
+        (var-set total-contract-executions (+ (var-get total-contract-executions) u1))
+      )
+      (map-set action-analytics
+        { action: action }
+        {
+          total-executions: (get total-executions action-stats),
+          total-revenue: (get total-revenue action-stats),
+          first-execution-block: (get first-execution-block action-stats),
+          last-execution-block: (get last-execution-block action-stats),
+          unique-users: (get unique-users action-stats),
+          failed-attempts: (+ (get failed-attempts action-stats) u1)
+        }
+      )
+    )
+  )
+)
+
+(define-public (perform-action-with-analytics (action (string-ascii 50)))
+  (let (
+    (result (perform-action action))
+  )
+    (match result
+      success (begin
+        (update-analytics action tx-sender (get cost-paid success) true)
+        (ok success)
+      )
+      error (begin
+        (update-analytics action tx-sender u0 false)
+        (err error)
+      )
+    )
+  )
+)
+
+(define-public (perform-subscription-action-with-analytics (action (string-ascii 50)))
+  (let (
+    (result (perform-subscription-action action))
+  )
+    (match result
+      success (begin
+        (update-analytics action tx-sender u0 true)
+        (ok success)
+      )
+      error (begin
+        (update-analytics action tx-sender u0 false)
+        (err error)
+      )
+    )
+  )
+)
+
+(define-read-only (get-action-analytics (action (string-ascii 50)))
+  (map-get? action-analytics { action: action })
+)
+
+(define-read-only (get-daily-analytics (action (string-ascii 50)) (day uint))
+  (map-get? daily-analytics { action: action, day: day })
+)
+
+(define-read-only (get-user-analytics (user principal))
+  (map-get? user-analytics { user: user })
+)
+
+(define-read-only (get-action-performance-summary (action (string-ascii 50)))
+  (let (
+    (stats (map-get? action-analytics { action: action }))
+    (current-block stacks-block-height)
+  )
+    (match stats
+      some-stats (some {
+        total-executions: (get total-executions some-stats),
+        total-revenue: (get total-revenue some-stats),
+        unique-users: (get unique-users some-stats),
+        success-rate: (if (> (+ (get total-executions some-stats) (get failed-attempts some-stats)) u0)
+          (/ (* (get total-executions some-stats) u100) (+ (get total-executions some-stats) (get failed-attempts some-stats)))
+          u0),
+        average-revenue-per-execution: (if (> (get total-executions some-stats) u0)
+          (/ (get total-revenue some-stats) (get total-executions some-stats))
+          u0),
+        days-active: (if (> (get first-execution-block some-stats) u0)
+          (/ (- current-block (get first-execution-block some-stats)) u144)
+          u0)
+      })
+      none
+    )
+  )
+)
+
+(define-read-only (get-contract-overview)
+  (let (
+    (current-block stacks-block-height)
+    (launch-block (var-get contract-launch-block))
+  )
+    {
+      total-executions: (var-get total-contract-executions),
+      total-revenue: (+ (var-get contract-balance) (var-get total-revenue) (var-get subscription-revenue)),
+      days-since-launch: (if (> launch-block u0) (/ (- current-block launch-block) u144) u0),
+      current-block: current-block,
+      launch-block: launch-block
+    }
+  )
+)
+
+(define-read-only (get-top-actions-by-revenue (limit uint))
+  (let (
+    (all-actions (list "action1" "action2" "action3" "action4" "action5"))
+  )
+    (map get-action-revenue-summary all-actions)
+  )
+)
+
+(define-private (get-action-revenue-summary (action (string-ascii 50)))
+  (let (
+    (stats (map-get? action-analytics { action: action }))
+  )
+    (match stats
+      some-stats {
+        action: action,
+        total-revenue: (get total-revenue some-stats),
+        total-executions: (get total-executions some-stats)
+      }
+      {
+        action: action,
+        total-revenue: u0,
+        total-executions: u0
+      }
+    )
+  )
+)
+
+(define-read-only (get-user-engagement-score (user principal))
+  (let (
+    (stats (map-get? user-analytics { user: user }))
+    (current-block stacks-block-height)
+  )
+    (match stats
+      some-stats
+        (let (
+          (days-since-first-action (if (> (get first-action-block some-stats) u0)
+            (/ (- current-block (get first-action-block some-stats)) u144)
+            u1))
+          (days-since-last-action (if (> (get last-action-block some-stats) u0)
+            (/ (- current-block (get last-action-block some-stats)) u144)
+            u0))
+        )
+          {
+            total-actions: (get total-actions some-stats),
+            total-spent: (get total-spent some-stats),
+            unique-actions-used: (get unique-actions-used some-stats),
+            actions-per-day: (if (> days-since-first-action u0)
+              (/ (get total-actions some-stats) days-since-first-action)
+              u0),
+            recency-score: (if (<= days-since-last-action u7) u100 
+              (if (<= days-since-last-action u30) u50 u0))
+          }
+        )
+      {
+        total-actions: u0,
+        total-spent: u0,
+        unique-actions-used: u0,
+        actions-per-day: u0,
+        recency-score: u0
+      }
+    )
+  )
+)
