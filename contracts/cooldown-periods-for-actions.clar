@@ -891,3 +891,231 @@
     )
   )
 )
+
+(define-constant ERR_DELEGATION_NOT_FOUND (err u109))
+(define-constant ERR_DELEGATION_EXPIRED (err u110))
+(define-constant ERR_DELEGATION_REVOKED (err u111))
+
+(define-map user-delegations
+  { delegator: principal, delegate: principal, action: (string-ascii 50) }
+  {
+    authorized: bool,
+    expiry-block: uint,
+    created-block: uint,
+    total-executions: uint
+  }
+)
+
+(define-map delegation-registry
+  { delegator: principal }
+  {
+    total-delegates: uint,
+    total-delegations: uint,
+    active-delegations: uint
+  }
+)
+
+(define-public (authorize-delegate (delegate principal) (action (string-ascii 50)) (expiry-block uint))
+  (let (
+    (current-block stacks-block-height)
+    (registry (default-to 
+      { total-delegates: u0, total-delegations: u0, active-delegations: u0 }
+      (map-get? delegation-registry { delegator: tx-sender })
+    ))
+  )
+    (begin
+      (asserts! (> expiry-block current-block) ERR_INVALID_PARAMETERS)
+      (asserts! (not (is-eq delegate tx-sender)) ERR_INVALID_PARAMETERS)
+      
+      (map-set user-delegations
+        { delegator: tx-sender, delegate: delegate, action: action }
+        {
+          authorized: true,
+          expiry-block: expiry-block,
+          created-block: current-block,
+          total-executions: u0
+        }
+      )
+      
+      (map-set delegation-registry
+        { delegator: tx-sender }
+        {
+          total-delegates: (+ (get total-delegates registry) u1),
+          total-delegations: (+ (get total-delegations registry) u1),
+          active-delegations: (+ (get active-delegations registry) u1)
+        }
+      )
+      
+      (ok {
+        delegator: tx-sender,
+        delegate: delegate,
+        action: action,
+        expiry-block: expiry-block
+      })
+    )
+  )
+)
+
+(define-public (revoke-delegation (delegate principal) (action (string-ascii 50)))
+  (let (
+    (delegation (unwrap! (map-get? user-delegations { delegator: tx-sender, delegate: delegate, action: action }) ERR_DELEGATION_NOT_FOUND))
+    (registry (unwrap! (map-get? delegation-registry { delegator: tx-sender }) ERR_DELEGATION_NOT_FOUND))
+  )
+    (begin
+      (asserts! (get authorized delegation) ERR_DELEGATION_REVOKED)
+      
+      (map-set user-delegations
+        { delegator: tx-sender, delegate: delegate, action: action }
+        {
+          authorized: false,
+          expiry-block: (get expiry-block delegation),
+          created-block: (get created-block delegation),
+          total-executions: (get total-executions delegation)
+        }
+      )
+      
+      (map-set delegation-registry
+        { delegator: tx-sender }
+        {
+          total-delegates: (get total-delegates registry),
+          total-delegations: (get total-delegations registry),
+          active-delegations: (- (get active-delegations registry) u1)
+        }
+      )
+      
+      (ok true)
+    )
+  )
+)
+
+(define-public (perform-delegated-action (delegator principal) (action (string-ascii 50)))
+  (let (
+    (delegation (unwrap! (map-get? user-delegations { delegator: delegator, delegate: tx-sender, action: action }) ERR_DELEGATION_NOT_FOUND))
+    (action-data (unwrap! (map-get? action-cooldowns { action: action }) ERR_ACTION_NOT_FOUND))
+    (last-action-data (map-get? user-last-action-time { user: delegator, action: action }))
+    (current-block stacks-block-height)
+    (cooldown-blocks (get cooldown-blocks action-data))
+    (action-cost (get cost action-data))
+    (current-count (default-to u0 (get count (map-get? user-action-counts { user: delegator, action: action }))))
+  )
+    (begin
+      (asserts! (get authorized delegation) ERR_DELEGATION_REVOKED)
+      (asserts! (<= current-block (get expiry-block delegation)) ERR_DELEGATION_EXPIRED)
+      (asserts! (>= (stx-get-balance delegator) action-cost) ERR_INSUFFICIENT_PAYMENT)
+      
+      (match last-action-data
+        some-data 
+          (asserts! 
+            (>= current-block (+ (get last-time some-data) cooldown-blocks)) 
+            ERR_COOLDOWN_ACTIVE
+          )
+        true
+      )
+      
+      (if (> action-cost u0)
+        (begin
+          (unwrap! (stx-transfer? action-cost delegator (as-contract tx-sender)) ERR_TRANSFER_FAILED)
+          (var-set contract-balance (+ (var-get contract-balance) action-cost))
+        )
+        true
+      )
+      
+      (map-set user-last-action-time 
+        { user: delegator, action: action } 
+        { last-time: current-block }
+      )
+      
+      (map-set user-action-counts 
+        { user: delegator, action: action } 
+        { count: (+ current-count u1) }
+      )
+      
+      (map-set user-delegations
+        { delegator: delegator, delegate: tx-sender, action: action }
+        {
+          authorized: (get authorized delegation),
+          expiry-block: (get expiry-block delegation),
+          created-block: (get created-block delegation),
+          total-executions: (+ (get total-executions delegation) u1)
+        }
+      )
+      
+      (ok { 
+        delegator: delegator,
+        delegate: tx-sender,
+        action: action, 
+        block: current-block, 
+        count: (+ current-count u1),
+        cost-paid: action-cost
+      })
+    )
+  )
+)
+
+(define-public (extend-delegation (delegate principal) (action (string-ascii 50)) (new-expiry-block uint))
+  (let (
+    (delegation (unwrap! (map-get? user-delegations { delegator: tx-sender, delegate: delegate, action: action }) ERR_DELEGATION_NOT_FOUND))
+    (current-block stacks-block-height)
+  )
+    (begin
+      (asserts! (get authorized delegation) ERR_DELEGATION_REVOKED)
+      (asserts! (> new-expiry-block current-block) ERR_INVALID_PARAMETERS)
+      
+      (map-set user-delegations
+        { delegator: tx-sender, delegate: delegate, action: action }
+        {
+          authorized: true,
+          expiry-block: new-expiry-block,
+          created-block: (get created-block delegation),
+          total-executions: (get total-executions delegation)
+        }
+      )
+      
+      (ok new-expiry-block)
+    )
+  )
+)
+
+(define-read-only (get-delegation (delegator principal) (delegate principal) (action (string-ascii 50)))
+  (map-get? user-delegations { delegator: delegator, delegate: delegate, action: action })
+)
+
+(define-read-only (is-delegation-active (delegator principal) (delegate principal) (action (string-ascii 50)))
+  (let (
+    (delegation (map-get? user-delegations { delegator: delegator, delegate: delegate, action: action }))
+    (current-block stacks-block-height)
+  )
+    (match delegation
+      some-delegation
+        (and 
+          (get authorized some-delegation)
+          (<= current-block (get expiry-block some-delegation))
+        )
+      false
+    )
+  )
+)
+
+(define-read-only (get-delegation-registry (delegator principal))
+  (map-get? delegation-registry { delegator: delegator })
+)
+
+(define-read-only (get-delegation-stats (delegator principal) (delegate principal) (action (string-ascii 50)))
+  (let (
+    (delegation (map-get? user-delegations { delegator: delegator, delegate: delegate, action: action }))
+    (current-block stacks-block-height)
+  )
+    (match delegation
+      some-delegation
+        (some {
+          is-active: (and (get authorized some-delegation) (<= current-block (get expiry-block some-delegation))),
+          total-executions: (get total-executions some-delegation),
+          blocks-until-expiry: (if (<= current-block (get expiry-block some-delegation))
+            (- (get expiry-block some-delegation) current-block)
+            u0),
+          created-block: (get created-block some-delegation)
+        })
+      none
+    )
+  )
+)
