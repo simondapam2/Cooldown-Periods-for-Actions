@@ -11,6 +11,120 @@
   { last-time: uint }
 )
 
+(define-constant ERR_METADATA_NOT_FOUND (err u112))
+(define-constant ERR_ACTION_ALREADY_REGISTERED (err u113))
+(define-constant ERR_INVALID_METADATA (err u114))
+
+(define-map action-metadata
+  { action: (string-ascii 50) }
+  {
+    name: (string-ascii 50),
+    description: (string-ascii 200),
+    version: (string-ascii 20),
+    active: bool,
+    created-block: uint,
+    updated-block: uint
+  }
+)
+
+(define-map action-index
+  { index: uint }
+  { action: (string-ascii 50) }
+)
+
+(define-data-var registered-actions-count uint u0)
+
+(define-public (register-action-metadata (action (string-ascii 50)) (name (string-ascii 50)) (description (string-ascii 200)) (version (string-ascii 20)) (active bool))
+  (let (
+    (existing (map-get? action-metadata { action: action }))
+    (current-block stacks-block-height)
+    (count (var-get registered-actions-count))
+  )
+    (begin
+      (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+      (asserts! (is-none existing) ERR_ACTION_ALREADY_REGISTERED)
+      (map-set action-metadata
+        { action: action }
+        {
+          name: name,
+          description: description,
+          version: version,
+          active: active,
+          created-block: current-block,
+          updated-block: current-block
+        }
+      )
+      (map-set action-index { index: count } { action: action })
+      (var-set registered-actions-count (+ count u1))
+      (ok {
+        action: action,
+        name: name,
+        version: version,
+        active: active,
+        index: count
+      })
+    )
+  )
+)
+
+(define-public (update-action-metadata (action (string-ascii 50)) (name (string-ascii 50)) (description (string-ascii 200)) (version (string-ascii 20)) (active bool))
+  (let (
+    (meta (unwrap! (map-get? action-metadata { action: action }) ERR_METADATA_NOT_FOUND))
+    (current-block stacks-block-height)
+  )
+    (begin
+      (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+      (map-set action-metadata
+        { action: action }
+        {
+          name: name,
+          description: description,
+          version: version,
+          active: active,
+          created-block: (get created-block meta),
+          updated-block: current-block
+        }
+      )
+      (ok true)
+    )
+  )
+)
+
+(define-public (set-action-active (action (string-ascii 50)) (active bool))
+  (let (
+    (meta (unwrap! (map-get? action-metadata { action: action }) ERR_METADATA_NOT_FOUND))
+    (current-block stacks-block-height)
+  )
+    (begin
+      (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+      (map-set action-metadata
+        { action: action }
+        {
+          name: (get name meta),
+          description: (get description meta),
+          version: (get version meta),
+          active: active,
+          created-block: (get created-block meta),
+          updated-block: current-block
+        }
+      )
+      (ok active)
+    )
+  )
+)
+
+(define-read-only (get-action-metadata (action (string-ascii 50)))
+  (map-get? action-metadata { action: action })
+)
+
+(define-read-only (get-registered-actions-count)
+  (var-get registered-actions-count)
+)
+
+(define-read-only (get-action-by-index (index uint))
+  (map-get? action-index { index: index })
+)
+
 (define-map action-cooldowns 
   { action: (string-ascii 50) } 
   { cooldown-blocks: uint, cost: uint }
